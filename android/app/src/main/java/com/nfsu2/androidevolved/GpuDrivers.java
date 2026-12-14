@@ -15,10 +15,11 @@ import java.util.*;
  */
 final class GpuDrivers {
     static final class Driver {
-        final String id, name, library;
+        final String id, name, library, description, author;
         final File directory;
-        Driver(String id, String name, File directory, String library) {
+        Driver(String id, String name, File directory, String library, String description, String author) {
             this.id = id; this.name = name; this.directory = directory; this.library = library;
+            this.description = description; this.author = author;
         }
     }
     private static File root(Context context) {
@@ -36,7 +37,8 @@ final class GpuDrivers {
                 File loadDir = new File(dir, meta.getString("folder"));
                 if (!loadDir.getCanonicalPath().startsWith(dir.getCanonicalPath() + "/")) continue;
                 if (new File(loadDir, library).isFile())
-                    result.add(new Driver(dir.getName(), meta.getString("name"), loadDir, library));
+                    result.add(new Driver(dir.getName(), meta.getString("name"), loadDir, library,
+                            meta.optString("description", ""), meta.optString("author", "")));
             } catch (Exception ignored) { }
         }
         result.sort(Comparator.comparing(d -> d.name.toLowerCase(Locale.ROOT)));
@@ -70,17 +72,20 @@ final class GpuDrivers {
             DriverArchive.validateLibrary(new File(packageRoot, library));
             String name = meta.optString("name", library);
             if (name.trim().isEmpty() || name.length() > 120) throw new IOException("Nombre de driver no válido.");
+            String description = meta.optString("description", "");
+            String author = meta.optString("author", "");
             // Keep dependencies alongside the main library, including ZIPs with a wrapper directory.
             String relative = "payload";
             File installed = new File(root(context), UUID.randomUUID().toString());
             if (!installed.mkdirs()) throw new IOException("No se pudo instalar el driver.");
             try {
                 if (!packageRoot.renameTo(new File(installed, relative))) throw new IOException("No se pudo instalar el paquete.");
-                JSONObject record = new JSONObject().put("name", name).put("libraryName", library).put("folder", relative);
+                JSONObject record = new JSONObject().put("name", name).put("libraryName", library)
+                        .put("folder", relative).put("description", description).put("author", author);
                 Files.write(new File(installed, "driver.json").toPath(), record.toString().getBytes(StandardCharsets.UTF_8));
                 readOnly(new File(installed, relative));
             } catch (Exception error) { DriverArchive.delete(installed); throw error; }
-            return new Driver(installed.getName(), name, new File(installed, relative), library);
+            return new Driver(installed.getName(), name, new File(installed, relative), library, description, author);
         } finally {
             if (stage.exists()) DriverArchive.delete(stage);
         }

@@ -66,6 +66,8 @@ namespace {
 std::atomic<uint32_t> displayWidth{1280},displayHeight{720};
 std::atomic<uint32_t> renderWidth{0},renderHeight{0};
 std::atomic<unsigned> frameLimit{0};
+std::atomic<unsigned> displayRefreshRate{60};
+std::atomic<uint64_t> guestPauseEpoch{0};
 std::string hex(uint32_t va) {
     std::ostringstream out; out << "0x" << std::hex << std::setw(8) << std::setfill('0') << va;
     return out.str();
@@ -376,8 +378,16 @@ void d3dDispatch(){
         auto now=std::chrono::steady_clock::now();
         // Work since the frame began, without the pacer's wait, for the system's frame hints.
         static FrameWorkHint frameHint;static std::chrono::steady_clock::time_point frameBegan=now;
-        {unsigned limit=frameLimit.load(std::memory_order_relaxed);
-         frameHint.reportFrame(std::chrono::duration_cast<std::chrono::nanoseconds>(now-frameBegan).count(),1000000000ll/(limit?limit:60));}
+        static uint64_t lastPauseEpoch=guestPauseEpoch.load(std::memory_order_relaxed);
+        uint64_t currentPauseEpoch=guestPauseEpoch.load(std::memory_order_relaxed);
+        if(currentPauseEpoch!=lastPauseEpoch){
+            lastPauseEpoch=currentPauseEpoch;
+        }else{
+            unsigned limit=frameLimit.load(std::memory_order_relaxed);
+            unsigned targetFps=limit?limit:displayRefreshRate.load(std::memory_order_relaxed);
+            frameHint.reportFrame(std::chrono::duration_cast<std::chrono::nanoseconds>(now-frameBegan).count(),
+                                  1000000000ll/(targetFps?targetFps:60));
+        }
         auto deadline=pacer.deadline(now,frameLimit.load(std::memory_order_relaxed));
         // The renderer has returned; guest audio/streaming workers can use the
         // machine while this thread waits. Late frames incur no extra delay.
@@ -946,9 +956,12 @@ void setGuestPaused(bool paused) {
     // paused: in the background the last mixed sound repeated until the app
     // closed. Pause the output with the guest and restart it on resume.
     bool previous=guestPaused.exchange(paused);
-    if(previous!=paused&&soundStream){
-        aaudio_result_t status=paused?AAudioStream_requestPause(soundStream):AAudioStream_requestStart(soundStream);
-        if(status!=AAUDIO_OK)NFS_RUNTIME_LOG(ANDROID_LOG_WARN,"NFS","Audio %s failed: %d",paused?"pause":"resume",int(status));
+    if(previous!=paused){
+        guestPauseEpoch.fetch_add(1,std::memory_order_relaxed);
+        if(soundStream){
+            aaudio_result_t status=paused?AAudioStream_requestPause(soundStream):AAudioStream_requestStart(soundStream);
+            if(status!=AAUDIO_OK)NFS_RUNTIME_LOG(ANDROID_LOG_WARN,"NFS","Audio %s failed: %d",paused?"pause":"resume",int(status));
+        }
     }
 }
 bool guestDrivingControls() {return inputDrivingMode.load();}
@@ -978,9 +991,20 @@ void setGuestResolution(unsigned width,unsigned height){
 }
 void setGuestFrameLimit(unsigned framesPerSecond){
     frameLimit=(framesPerSecond>=30&&framesPerSecond<=240)?framesPerSecond:0;
-    // The game paces itself to 1/60 s; let it run at the cap (uncapped: the 120 Hz display).
-    nfs_widescreen_set_frame_rate(frameLimit.load()?frameLimit.load():120);
+    // The game paces itself to 1/60 s; let it run at the cap (uncapped: the display refresh rate).
+    unsigned refresh=displayRefreshRate.load(std::memory_order_relaxed);
+    nfs_widescreen_set_frame_rate(frameLimit.load()?frameLimit.load():(refresh>=60?refresh:60));
     NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Android frame limit %u FPS (0 means uncapped)",frameLimit.load());
+}
+void setGuestRefreshRate(unsigned hz){
+    unsigned clamped=hz<30?60:hz>240?240:hz;
+    displayRefreshRate.store(clamped,std::memory_order_relaxed);
+    if(!frameLimit.load(std::memory_order_relaxed)){
+        nfs_widescreen_set_frame_rate(clamped>=60?clamped:60);
+    }
+}
+void setGuestCpuAffinity(int mode){
+    setCoreAffinityOverride(mode);
 }
 void setGuestKey(unsigned scan,bool down){if(scan>=256)return;std::lock_guard<std::mutex> lock(inputMutex);if(bool(inputKeys[scan])==down)return;inputKeys[scan]=down?0x80:0;recordInputKey(scan,down);enqueueGuestKey(scan,down);}
 void clearGuestInput(){std::lock_guard<std::mutex> lock(inputMutex);for(unsigned scan=0;scan<256;++scan)if(inputKeys[scan]){recordInputKey(scan,false);enqueueGuestKey(scan,false);}inputKeys.fill(0);inputMouseButtons.fill(0);inputMouseX=inputMouseY=inputMouseZ=0;}

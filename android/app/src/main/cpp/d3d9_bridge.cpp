@@ -78,9 +78,16 @@ template<class T>T* nativeObject(uint32_t address){
     auto native=dynamic_cast<T*>(found->second.native);if(!native)throw std::runtime_error("D3D9 resource interface mismatch");return native;
 }
 uint32_t wrapTexture(IDirect3DBaseTexture9* texture){if(!texture)return 0;switch(texture->GetType()){case D3DRTYPE_TEXTURE:return wrap(texture,Kind::Texture);case D3DRTYPE_CUBETEXTURE:return wrap(texture,Kind::Cube);case D3DRTYPE_VOLUMETEXTURE:return wrap(texture,Kind::VolumeTexture);default:throw std::runtime_error("Unknown D3D9 base texture type");}}
+struct BcFormatCache {
+    IDirect3DDevice9* device=nullptr;
+    uint8_t checkedMask=0;
+    uint8_t supportedMask=0;
+};
+BcFormatCache bcCache;
 void retireGuestObject(uint32_t address){
     cachedObjectAddress=0;cachedObject=nullptr;
     auto found=objects.find(address);if(found==objects.end())return;
+    if(found->second.kind==Kind::Device&&found->second.native==bcCache.device)bcCache=BcFormatCache{};
     uint32_t table;std::memcpy(&table,pointer(address),4);
     freeGuest(table);freeGuest(address);addresses.erase(found->second.native);objects.erase(found);
 }
@@ -124,13 +131,31 @@ D3DPRESENT_PARAMETERS presentation(uint32_t address){
 }
 #include "d3d9_locks.inc"
 bool compressedFormat(D3DFORMAT format){return format>=D3DFMT_DXT1&&format<=D3DFMT_DXT5;}
+int dxtFormatIndex(D3DFORMAT format){
+    switch(format){
+    case D3DFMT_DXT1:return 0;case D3DFMT_DXT2:return 1;case D3DFMT_DXT3:return 2;
+    case D3DFMT_DXT4:return 3;case D3DFMT_DXT5:return 4;default:return -1;
+    }
+}
 D3DFORMAT nativeTextureFormat(IDirect3DDevice9* device,D3DFORMAT format,DWORD usage,D3DRESOURCETYPE type){
     if(!compressedFormat(format)||(usage&(D3DUSAGE_RENDERTARGET|D3DUSAGE_DEPTHSTENCIL)))return format;
     if(forceCpuTextures.load())return D3DFMT_A8B8G8R8;
+    int idx=(usage==0&&(type==D3DRTYPE_TEXTURE||type==D3DRTYPE_CUBETEXTURE))?dxtFormatIndex(format):-1;
+    if(idx>=0){
+        if(bcCache.device!=device){bcCache=BcFormatCache{device,0,0};}
+        uint8_t bit=uint8_t(1u<<idx);
+        if(bcCache.checkedMask&bit)return (bcCache.supportedMask&bit)?format:D3DFMT_A8B8G8R8;
+    }
     IDirect3D9* d3d=nullptr;D3DDEVICE_CREATION_PARAMETERS parameters{};D3DDISPLAYMODE mode{};
     if(FAILED(device->GetDirect3D(&d3d)))return format;
     device->GetCreationParameters(&parameters);d3d->GetAdapterDisplayMode(parameters.AdapterOrdinal,&mode);
     HRESULT supported=d3d->CheckDeviceFormat(parameters.AdapterOrdinal,parameters.DeviceType,mode.Format,usage,type,format);d3d->Release();
+    if(idx>=0){
+        uint8_t bit=uint8_t(1u<<idx);
+        bcCache.checkedMask|=bit;
+        if(SUCCEEDED(supported))bcCache.supportedMask|=bit;
+        if(idx==0)NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","DXT1 BC support: %s",SUCCEEDED(supported)?"GPU":"CPU fallback");
+    }
     return SUCCEEDED(supported)?format:D3DFMT_A8B8G8R8;
 }
 void describeOriginal(uint32_t address,D3DSURFACE_DESC* desc){auto view=compressionView(address);if(view.texture&&desc)desc->Format=static_cast<D3DFORMAT>(view.texture->format);}
@@ -151,6 +176,7 @@ void configureD3D9Bridge(void* base,uint32_t (*allocator)(uint32_t),void (*deall
 #endif
 }
 void shutdownD3D9Bridge(){
+    bcCache=BcFormatCache{};
     for(auto& lock:resourceLocks)freeGuest(lock.second.guest);resourceLocks.clear();
     for(uint32_t kind=15;kind;--kind)for(auto it=objects.begin();it!=objects.end();){
         if(static_cast<uint32_t>(it->second.kind)!=kind){++it;continue;}

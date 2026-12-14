@@ -36,7 +36,7 @@ import java.util.concurrent.Executors;
  * right (Vulkan driver, resolution, frame cap, widescreen, compatibility).
  */
 public final class LauncherActivity extends Activity {
-    private static final int REQUEST_DRIVER_ZIP = 45, REQUEST_DRIVER_PROBE = 46;
+    private static final int REQUEST_DRIVER_ZIP = 45, REQUEST_DRIVER_PROBE = 46, REQUEST_GAMEPAD_CONFIG = 47;
     // NFSU2 green.
     private static final int ACCENT = 0xFF8EE03A;
     /** {label, guest language name, LANGUAGES/<file>.bin}. */
@@ -227,6 +227,8 @@ public final class LauncherActivity extends Activity {
             optionsList.addView(optionRow("Driver Vulkan", driver == null ? "Del sistema" : driver.name, this::chooseDriver));
         optionsList.addView(optionRow("Probar driver", "GPU y funciones Vulkan", () -> probeDriver(false)));
         optionsList.addView(optionRow("Idioma", languageLabel(), this::chooseLanguage));
+        optionsList.addView(optionRow("Configurar mando", GamepadConfig.summaryForUi(this),
+                () -> startActivityForResult(new Intent(this, GamepadConfigActivity.class), REQUEST_GAMEPAD_CONFIG)));
         optionsList.addView(optionRow("Reiniciar caché gráfica", "Regenerar shaders", () -> GraphicsCache.prompt(this)));
         for (GameOptions.Option option : GameOptions.ALL)
             optionsList.addView(optionRow(option.title, option.label(GameOptions.get(this, option.key)), () -> chooseOption(option)));
@@ -319,7 +321,8 @@ public final class LauncherActivity extends Activity {
         title.setTextColor(0xFFFFFFFF);
         title.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
         android.widget.TextView advice = new android.widget.TextView(this);
-        advice.setText((renderer.isEmpty() ? "" : "GPU: " + renderer + "\n") + GpuAdvice.advice(GpuAdvice.family(renderer)));
+        advice.setText((renderer.isEmpty() ? "" : "GPU: " + renderer + "\n")
+                + GpuAdvice.advice(GpuAdvice.family(renderer, GpuAdvice.cachedVendorId(this))));
         advice.setTextSize(14);
         advice.setTextColor(0xCCFFFFFF);
         advice.setPadding(0, Math.round(8 * density), 0, 0);
@@ -342,8 +345,14 @@ public final class LauncherActivity extends Activity {
                     GpuDrivers.select(this, which == 0 ? "" : drivers.get(which - 1).id);
                     refreshOptions(); dialog.dismiss();
                     String renderer = GpuAdvice.renderer(this);
-                    if (which > 0 && GpuAdvice.mismatched(GpuAdvice.family(renderer), drivers.get(which - 1).name))
-                        message("Driver Vulkan", String.format(java.util.Locale.ROOT, "Este driver no es para tu GPU (%s): el juego probablemente no arrancará. Elige el driver del sistema o uno hecho para tu GPU.", renderer));
+                    if (which > 0) {
+                        GpuDrivers.Driver chosen = drivers.get(which - 1);
+                        if (GpuAdvice.mismatched(GpuAdvice.family(renderer, GpuAdvice.cachedVendorId(this)),
+                                chosen.name, chosen.library, chosen.description)) {
+                            message("Driver Vulkan", String.format(java.util.Locale.ROOT,
+                                    "Este driver no es para tu GPU (%s): el juego probablemente no arrancará. Elige el driver del sistema o uno hecho para tu GPU.", renderer));
+                        }
+                    }
                 })
                 .setPositiveButton("Importar ZIP", (dialog, which) -> startActivityForResult(
                         new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE),
@@ -368,6 +377,7 @@ public final class LauncherActivity extends Activity {
         try {
             org.json.JSONObject gpu = new org.json.JSONObject(report);
             boolean failed = gpu.optBoolean("driverLoadFailed") || gpu.has("probeError");
+            if (!failed) GpuAdvice.saveProbeResult(this, gpu, GpuDrivers.selectedId(this));
             if (playAfterProbe && !failed && gpu.optBoolean("compatible")) { playAfterProbe = false; launch(); return; }
             // The player pressed PLAY: a driver that loads but lacks a feature the
             // probe checks may still run the game (issue #1107), so offer it.
@@ -391,7 +401,9 @@ public final class LauncherActivity extends Activity {
 
     @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode == REQUEST_DRIVER_PROBE) {
+        if (requestCode == REQUEST_GAMEPAD_CONFIG) {
+            refreshOptions();
+        } else if (requestCode == REQUEST_DRIVER_PROBE) {
             showDriverReport(resultCode == RESULT_OK && data != null ? data.getStringExtra("gpu_report")
                     : "{\"probeError\":\"La prueba se cerró o fue cancelada.\",\"driverLoadFailed\":true}");
         } else if (requestCode == REQUEST_DRIVER_ZIP && resultCode == RESULT_OK && data != null && data.getData() != null) {
@@ -482,12 +494,7 @@ public final class LauncherActivity extends Activity {
         else launch();
     }
 
-    // SoCs whose GPU cannot run the game at 75-100% resolution: PowerVR BXM/GE83xx,
-    // Mali-G52/G57 MC1-2, Adreno 610/613/619. Moto g54 reports (MT6855) showed lag and
-    // audio cuts at native resolution. Asked once; the options stay the player's.
-    private static final String[] WEAK_GPU_SOCS = {"MT6855", "MT6765", "MT6762", "MT6768", "MT6769", "MT6785",
-            "MT6789", "MT6833", "MT6835", "T606", "T612", "T616", "T618", "UMS9230", "SC9863", "SM6225", "SM4350",
-            "SM4450", "SM6115"};
+    // Weak-GPU detection lives in GpuAdvice.isWeakGpu (covers API 29+ by GPU name and API 31+ SoC model).
 
     // A 64-bit phone running the 32-bit APK: slower code and no Turnip/PanVK drivers.
     // About 40 reports in two weeks came from such phones (Dimensity 7050, Helio G85/G99,
@@ -523,10 +530,9 @@ public final class LauncherActivity extends Activity {
     }
 
     private boolean suggestLighterSettings() {
-        if (Build.VERSION.SDK_INT < 31 || GameOptions.prefs(this).getBoolean("light_settings_asked", false)) return false;
-        String soc = Build.SOC_MODEL == null ? "" : Build.SOC_MODEL.toUpperCase(java.util.Locale.ROOT);
-        boolean weak = false;
-        for (String model : WEAK_GPU_SOCS) if (soc.contains(model)) weak = true;
+        if (GameOptions.prefs(this).getBoolean("light_settings_asked", false)) return false;
+        String soc = Build.VERSION.SDK_INT >= 31 && Build.SOC_MODEL != null ? Build.SOC_MODEL : "";
+        boolean weak = GpuAdvice.isWeakGpu(GpuAdvice.renderer(this), soc);
         String resolution = GameOptions.get(this, GameOptions.RESOLUTION);
         if (!weak || !(resolution.equals("100") || resolution.equals("75"))) return false;
         GameOptions.prefs(this).edit().putBoolean("light_settings_asked", true).apply();
@@ -555,6 +561,8 @@ public final class LauncherActivity extends Activity {
         int[] size = GameOptions.renderSize(this, Math.max(metrics.widthPixels, metrics.heightPixels),
                 Math.min(metrics.widthPixels, metrics.heightPixels));
         String[] loader = GpuDrivers.loaderArguments(this);
+        String soc = Build.VERSION.SDK_INT >= 31 && Build.SOC_MODEL != null ? Build.SOC_MODEL : "";
+        boolean weakGpu = GpuAdvice.isWeakGpu(GpuAdvice.renderer(this), soc);
         startActivity(new Intent(this, GameActivity.class)
                 .putExtra("language", GameOptions.language(this))
                 .putExtra("renderWidth", size[0]).putExtra("renderHeight", size[1])
@@ -564,7 +572,10 @@ public final class LauncherActivity extends Activity {
                 .putExtra("minimapTop", GameOptions.get(this, GameOptions.MINIMAP).equals("top"))
                 .putExtra("backBuffers", Integer.parseInt(GameOptions.get(this, GameOptions.LATENCY)))
                 .putExtra("cpuTextures", GameOptions.get(this, GameOptions.TEXTURES).equals("cpu"))
+                .putExtra("cpuAffinity", GameOptions.get(this, GameOptions.CPU_AFFINITY))
+                .putExtra("weakGpu", weakGpu)
                 .putExtra("onlineServer", GameOptions.onlineServer(this))
+                .putExtra("gamepadConfig", GamepadConfig.load(this).toJson())
                 .putExtra("driverLoader", loader));
     }
 

@@ -32,7 +32,9 @@ std::string probe(const char* hooks, const char* temp, const char* directory, co
         version(&loaderVersion);
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.pApplicationName = "NFSU2 driver probe";
-    app.apiVersion = loaderVersion >= VK_API_VERSION_1_1 ? VK_API_VERSION_1_1 : VK_API_VERSION_1_0;
+    app.apiVersion = loaderVersion >= VK_API_VERSION_1_2 ? VK_API_VERSION_1_2
+                   : loaderVersion >= VK_API_VERSION_1_1 ? VK_API_VERSION_1_1
+                   : VK_API_VERSION_1_0;
     VkInstanceCreateInfo instanceInfo{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     instanceInfo.pApplicationInfo = &app;
     VkInstance instance{};
@@ -58,6 +60,20 @@ std::string probe(const char* hooks, const char* temp, const char* directory, co
     std::vector<VkPhysicalDevice> devices(count);
     vkEnumeratePhysicalDevices(instance, &count, devices.data());
     VkPhysicalDevice gpu = devices[0];
+    for (VkPhysicalDevice candidate : devices) {
+        VkPhysicalDeviceProperties candProps{};
+        vkGetPhysicalDeviceProperties(candidate, &candProps);
+        if (candProps.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) continue;
+        uint32_t qCount = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(candidate, &qCount, nullptr);
+        std::vector<VkQueueFamilyProperties> qFamilies(qCount);
+        vkGetPhysicalDeviceQueueFamilyProperties(candidate, &qCount, qFamilies.data());
+        bool hasGraphics = false;
+        for (const auto& qf : qFamilies) {
+            if (qf.queueFlags & VK_QUEUE_GRAPHICS_BIT) { hasGraphics = true; break; }
+        }
+        if (hasGraphics) { gpu = candidate; break; }
+    }
     VkPhysicalDeviceProperties props{};
     VkPhysicalDeviceFeatures features{};
     vkGetPhysicalDeviceProperties(gpu, &props);
@@ -106,6 +122,24 @@ std::string probe(const char* hooks, const char* temp, const char* directory, co
     }
 
     // Capabilities alone do not prove an imported driver can create a device.
+    // Enable the same core features DXVK requests so driver bugs or rejections surface here.
+    VkPhysicalDeviceFeatures enabled{};
+    enabled.robustBufferAccess = features.robustBufferAccess;
+    enabled.fullDrawIndexUint32 = features.fullDrawIndexUint32;
+    enabled.imageCubeArray = features.imageCubeArray;
+    enabled.independentBlend = features.independentBlend;
+    enabled.depthBiasClamp = features.depthBiasClamp;
+    enabled.occlusionQueryPrecise = features.occlusionQueryPrecise;
+    enabled.shaderStorageImageWriteWithoutFormat = features.shaderStorageImageWriteWithoutFormat;
+    enabled.textureCompressionBC = features.textureCompressionBC;
+    enabled.multiViewport = features.multiViewport;
+    enabled.shaderClipDistance = features.shaderClipDistance;
+    enabled.shaderCullDistance = features.shaderCullDistance;
+    enabled.geometryShader = features.geometryShader;
+    enabled.sampleRateShading = features.sampleRateShading;
+    enabled.depthClamp = features.depthClamp;
+    enabled.fillModeNonSolid = features.fillModeNonSolid;
+
     VkResult deviceResult = VK_ERROR_INITIALIZATION_FAILED;
     uint32_t familyCount = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(gpu, &familyCount, nullptr);
@@ -120,6 +154,7 @@ std::string probe(const char* hooks, const char* temp, const char* directory, co
         VkDeviceCreateInfo info{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
         info.queueCreateInfoCount = 1; info.pQueueCreateInfos = &queue;
         info.enabledExtensionCount = hasExtension(swapchain) ? 1 : 0; info.ppEnabledExtensionNames = &swapchain;
+        info.pEnabledFeatures = &enabled;
         VkDevice device{};
         deviceResult = vkCreateDevice(gpu, &info, nullptr, &device);
         if (deviceResult == VK_SUCCESS)

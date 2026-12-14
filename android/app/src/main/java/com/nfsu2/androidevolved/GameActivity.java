@@ -90,6 +90,8 @@ public final class GameActivity extends NativeActivity {
                     updateTiltSensor();
                 }).setNegativeButton("Cancelar",null).show();
     }
+    private static final int REQUEST_GAMEPAD_CONFIG = 48;
+    private GamepadConfig gamepadConfig;
     private android.hardware.input.InputManager inputManager;
     private final android.hardware.input.InputManager.InputDeviceListener gamepadListener=new android.hardware.input.InputManager.InputDeviceListener() {
         @Override public void onInputDeviceAdded(int id) {updateGamepads();}
@@ -104,22 +106,16 @@ public final class GameActivity extends NativeActivity {
      */
     private void updateGamepads() {
         boolean connected=false;
+        boolean allowInternal=gamepadConfig!=null&&gamepadConfig.allowInternal;
         java.util.ArrayList<Integer> accepted=new java.util.ArrayList<>();
         StringBuilder seen=new StringBuilder();
         for(int id:android.view.InputDevice.getDeviceIds()) {
             android.view.InputDevice device=android.view.InputDevice.getDevice(id);
             if(device==null||device.isVirtual())continue;
             int sources=device.getSources();
-            boolean buttons=(sources&android.view.InputDevice.SOURCE_GAMEPAD)==android.view.InputDevice.SOURCE_GAMEPAD;
-            // Some fingerprint sensors advertise JOYSTICK with only a Z axis.
-            boolean stick=(sources&android.view.InputDevice.SOURCE_JOYSTICK)==android.view.InputDevice.SOURCE_JOYSTICK&&
-                    device.getMotionRange(android.view.MotionEvent.AXIS_X)!=null&&
-                    device.getMotionRange(android.view.MotionEvent.AXIS_Y)!=null;
-            boolean keys=(sources&android.view.InputDevice.SOURCE_KEYBOARD)==android.view.InputDevice.SOURCE_KEYBOARD&&
-                    device.getKeyboardType()!=android.view.InputDevice.KEYBOARD_TYPE_ALPHABETIC&&
-                    device.hasKeys(android.view.KeyEvent.KEYCODE_BUTTON_A)[0];
-            boolean pad=device.isExternal()&&(buttons||stick||keys);
-            seen.append(seen.length()==0?"":"; ").append(device.getName()).append(" [").append(Integer.toHexString(sources))
+            boolean pad=GamepadConfig.isAcceptedGamepad(device,allowInternal);
+            seen.append(seen.length()==0?"":"; ").append(device.getName())
+                    .append(String.format(java.util.Locale.ROOT," [%04x:%04x %x",device.getVendorId(),device.getProductId(),sources))
                     .append(device.isExternal()?" external":" internal").append(pad?" pad":"").append(']');
             if(pad){connected=true;accepted.add(id);}
         }
@@ -128,7 +124,8 @@ public final class GameActivity extends NativeActivity {
         int[] ids=new int[accepted.size()];for(int i=0;i<ids.length;++i)ids[i]=accepted.get(i);
         nativeGamepadDevices(ids);
         if(touchControls!=null)touchControls.setGamepadConnected(connected);
-        nativeGamepadConnected(connected);
+        boolean directInputPad=connected&&(gamepadConfig==null||gamepadConfig.mode==GamepadConfig.MODE_DIRECT_INPUT);
+        nativeGamepadConnected(directInputPad);
     }
     private final Runnable updateControlMode = new Runnable() {
         @Override public void run() {
@@ -154,9 +151,24 @@ public final class GameActivity extends NativeActivity {
     private static native void nativeOnlineServer(String host);
     private static native void nativeGamepadConnected(boolean connected);
     private static native void nativeGamepadDevices(int[] ids);
+    private static native void nativeGamepadConfig(int[] actions, int[] types, int[] codes, int[] dirs, float[] restValues, float deadzone, int mode);
+    private void applyGamepadConfig(GamepadConfig config) {
+        gamepadConfig = config;
+        GamepadConfig.NativePayload payload = config.flattenForNative();
+        nativeGamepadConfig(payload.actions, payload.types, payload.codes, payload.dirs,
+                payload.restValues, payload.deadzone, payload.mode);
+    }
+    private void showGamepadConfig() {
+        GamepadConfig current = gamepadConfig != null ? gamepadConfig : GamepadConfig.load(this);
+        startActivityForResult(new Intent(this, GamepadConfigActivity.class)
+                .putExtra("gamepadConfig", current.toJson()), REQUEST_GAMEPAD_CONFIG);
+    }
     private static native void nativeMinimapTop(boolean top);
     private static native void nativeBackBuffers(int count);
     private static native void nativeCpuTextures(boolean enabled);
+    private static native void nativeCpuAffinity(int mode);
+    private static native void nativeRefreshRate(int hz);
+    private static native void nativeWeakGpu(boolean weak);
     private static native void nativeGpuDriver(String hooks, String temp, String directory, String library);
     private void showFrameLimitOptions() {
         GameOptions.Option option=GameOptions.find(GameOptions.FPS);
@@ -232,9 +244,23 @@ public final class GameActivity extends NativeActivity {
         nativeMinimapTop(launch.getBooleanExtra("minimapTop", GameOptions.get(this, GameOptions.MINIMAP).equals("top")));
         nativeBackBuffers(launch.getIntExtra("backBuffers", Integer.parseInt(GameOptions.get(this, GameOptions.LATENCY))));
         nativeCpuTextures(launch.getBooleanExtra("cpuTextures", GameOptions.get(this, GameOptions.TEXTURES).equals("cpu")));
+        String affinity = launch.getStringExtra("cpuAffinity");
+        if (affinity == null) affinity = GameOptions.get(this, GameOptions.CPU_AFFINITY);
+        nativeCpuAffinity("main".equals(affinity) ? 1 : "off".equals(affinity) ? 2 : 0);
+        nativeRefreshRate(Math.round(windowParams.preferredRefreshRate));
+        String soc = Build.VERSION.SDK_INT >= 31 && Build.SOC_MODEL != null ? Build.SOC_MODEL : "";
+        nativeWeakGpu(launch.getBooleanExtra("weakGpu", GpuAdvice.isWeakGpu(GpuAdvice.renderer(this), soc)));
         String[] loader = launch.getStringArrayExtra("driverLoader");
         if (loader == null || loader.length != 4) loader = GpuDrivers.loaderArguments(this);
         nativeGpuDriver(loader[0], loader[1], loader[2], loader[3]);
+        String padJson = launch.getStringExtra("gamepadConfig");
+        if (padJson != null) {
+            try { gamepadConfig = GamepadConfig.fromJson(padJson); }
+            catch (Exception ignored) { gamepadConfig = GamepadConfig.load(this); }
+        } else {
+            gamepadConfig = GamepadConfig.load(this);
+        }
+        applyGamepadConfig(gamepadConfig);
         status = new TextView(this);
         status.setTextColor(Color.WHITE);
         status.setBackgroundColor(0xb0000000);
@@ -246,7 +272,7 @@ public final class GameActivity extends NativeActivity {
         statusWindow = new PopupWindow(status, ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT, false);
         statusWindow.setTouchable(false);
-        touchControls = new RacingControlsView(this, this::setTouchKey, this::showTextInput,this::showTiltOptions,this::showFrameLimitOptions);
+        touchControls = new RacingControlsView(this, this::setTouchKey, this::showTextInput,this::showTiltOptions,this::showFrameLimitOptions,this::showGamepadConfig);
         touchControls.setPointer(GameActivity::nativePointer);
         controlsWindow = new PopupWindow(touchControls, ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT, false);
@@ -338,6 +364,19 @@ public final class GameActivity extends NativeActivity {
             } else {
                 requestPermissions(new String[]{Manifest.permission.READ_EXTERNAL_STORAGE, Manifest.permission.WRITE_EXTERNAL_STORAGE}, 1);
             }
+        }
+    }
+    @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQUEST_GAMEPAD_CONFIG && resultCode == RESULT_OK) {
+            String json = data != null ? data.getStringExtra("gamepadConfig") : null;
+            if (json != null) {
+                try { applyGamepadConfig(GamepadConfig.fromJson(json)); }
+                catch (Exception ignored) { applyGamepadConfig(GamepadConfig.load(this)); }
+            } else {
+                applyGamepadConfig(GamepadConfig.load(this));
+            }
+            updateGamepads();
         }
     }
     @Override public void onRequestPermissionsResult(int code, String[] permissions, int[] results) {

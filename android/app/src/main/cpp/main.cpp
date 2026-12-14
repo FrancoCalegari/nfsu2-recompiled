@@ -13,6 +13,7 @@
 #include <chrono>
 #include <filesystem>
 #include <cstdlib>
+#include <cstdio>
 #include <unistd.h>
 #include "vertex_formats.h"
 #include "guest_memory.h"
@@ -239,6 +240,7 @@ struct Host {
     GuestBootWorker guestWorker;
 };
 static GamepadInput gamepad;
+static std::mutex gamepadMutex;
 // Device ids the Java side accepted as real gamepads (updateGamepads). Events
 // from anything else never reach the pad: several MediaTek phones expose
 // sensors and side keys as joysticks whose X axis rests off centre.
@@ -250,7 +252,12 @@ static bool acceptedGamepad(const AInputEvent* event){
     return std::find(gamepadDevices.begin(),gamepadDevices.end(),AInputEvent_getDeviceId(event))!=gamepadDevices.end();
 }
 static void setPadKey(unsigned scan,bool down){setGuestKey(scan,down);}
-static void publishPad(){
+static void publishPadLocked(){
+    if(gamepad.mode()==GamepadMode::KeyboardOnly){
+        const float zero[6]={};
+        setGuestPad(zero,0,0,0);
+        return;
+    }
     auto state=gamepad.padState();
     // Z: LT pushes it one way and RT the other, as DirectInput shows an Xbox pad.
     const float axes[6]={state.leftX,state.leftY,state.leftTrigger-state.rightTrigger,state.rightX,state.rightY,0.f};
@@ -259,7 +266,11 @@ static void publishPad(){
 static void onCommand(android_app* app, int32_t command) {
     auto& h = *static_cast<Host*>(app->userData);
     if (command == APP_CMD_RESUME) { h.resumed = true; h.failed = false; }
-    if (command == APP_CMD_PAUSE) { setGuestPaused(true);gamepad.releaseAll(setPadKey);clearGuestInput();h.resumed = false; h.renderer.stop();acknowledgeD3D9Surface(false);setD3D9HostWindow(nullptr); }
+    if (command == APP_CMD_PAUSE) {
+        setGuestPaused(true);
+        {std::lock_guard<std::mutex> lock(gamepadMutex);gamepad.releaseAll(setPadKey);publishPadLocked();}
+        clearGuestInput();h.resumed = false; h.renderer.stop();acknowledgeD3D9Surface(false);setD3D9HostWindow(nullptr);
+    }
     if (command == APP_CMD_TERM_WINDOW || command == APP_CMD_WINDOW_RESIZED || command == APP_CMD_INIT_WINDOW) {
         setGuestPaused(true);h.renderer.stop(); h.failed = false;
         acknowledgeD3D9Surface(false);setD3D9HostWindow(nullptr);
@@ -271,7 +282,7 @@ static void onCommand(android_app* app, int32_t command) {
 static std::atomic<bool> gamepadUsed{false};
 static void notePadUse(const AInputEvent* event){
     if(AInputEvent_getType(event)==AINPUT_EVENT_TYPE_KEY){if(AKeyEvent_getAction(event)==AKEY_EVENT_ACTION_DOWN)gamepadUsed=true;return;}
-    for(int32_t axis:{AMOTION_EVENT_AXIS_X,AMOTION_EVENT_AXIS_Y,AMOTION_EVENT_AXIS_Z,AMOTION_EVENT_AXIS_RZ,AMOTION_EVENT_AXIS_HAT_X,AMOTION_EVENT_AXIS_HAT_Y})
+    for(int32_t axis:{AMOTION_EVENT_AXIS_X,AMOTION_EVENT_AXIS_Y,AMOTION_EVENT_AXIS_Z,AMOTION_EVENT_AXIS_RX,AMOTION_EVENT_AXIS_RY,AMOTION_EVENT_AXIS_RZ,AMOTION_EVENT_AXIS_HAT_X,AMOTION_EVENT_AXIS_HAT_Y})
         if(std::fabs(AMotionEvent_getAxisValue(event,axis,0))>.5f){gamepadUsed=true;return;}
     for(int32_t axis:{AMOTION_EVENT_AXIS_LTRIGGER,AMOTION_EVENT_AXIS_RTRIGGER,AMOTION_EVENT_AXIS_BRAKE,AMOTION_EVENT_AXIS_GAS})
         if(AMotionEvent_getAxisValue(event,axis,0)>.3f){gamepadUsed=true;return;}
@@ -279,15 +290,31 @@ static void notePadUse(const AInputEvent* event){
 extern "C" JNIEXPORT jboolean JNICALL Java_com_nfsu2_androidevolved_GameActivity_nativeGamepadUsed(JNIEnv*,jclass){return gamepadUsed.exchange(false)?JNI_TRUE:JNI_FALSE;}
 static int32_t onInput(android_app*,AInputEvent* event){
     int32_t type=AInputEvent_getType(event);
-    gamepad.setKeyEmulation(!guestGamepadInUse());
     if(type==AINPUT_EVENT_TYPE_MOTION){
         if(!acceptedGamepad(event))return 0;
-        bool handled=gamepad.motion(event,guestDrivingControls(),setPadKey);if(handled){notePadUse(event);publishPad();}return handled?1:0;
+        bool handled=false;
+        {
+            std::lock_guard<std::mutex> lock(gamepadMutex);
+            gamepad.setKeyEmulation(!guestGamepadInUse());
+            handled=gamepad.motion(event,guestDrivingControls(),setPadKey);
+            if(handled)publishPadLocked();
+        }
+        if(handled){notePadUse(event);return 1;}
+        return 0;
     }
     if(type!=AINPUT_EVENT_TYPE_KEY)return 0;
     // Any key of an accepted pad, whatever source it reports (pads in keyboard
     // mode send KEYBOARD); keys it does not map fall through to the table below.
-    if(acceptedGamepad(event)&&gamepad.key(event,guestDrivingControls(),setPadKey)){notePadUse(event);publishPad();return 1;}
+    if(acceptedGamepad(event)){
+        bool handled=false;
+        {
+            std::lock_guard<std::mutex> lock(gamepadMutex);
+            gamepad.setKeyEmulation(!guestGamepadInUse());
+            handled=gamepad.key(event,guestDrivingControls(),setPadKey);
+            if(handled)publishPadLocked();
+        }
+        if(handled){notePadUse(event);return 1;}
+    }
     int32_t key=AKeyEvent_getKeyCode(event);unsigned scan=0;
     switch(key){
     case AKEYCODE_DPAD_UP:scan=0xc8;break;case AKEYCODE_DPAD_DOWN:scan=0xd0;break;
@@ -343,6 +370,43 @@ extern "C" JNIEXPORT void JNICALL Java_com_nfsu2_androidevolved_GameActivity_nat
     if(devices.size()<gamepadDevices.size())gamepadsRemoved=true;
     gamepadDevices=std::move(devices);
 }
+extern "C" JNIEXPORT void JNICALL Java_com_nfsu2_androidevolved_GameActivity_nativeGamepadConfig(
+        JNIEnv* env,jclass,jintArray actions,jintArray types,jintArray codes,jintArray dirs,
+        jfloatArray restValues,jfloat deadzone,jint mode){
+    jsize count=actions?env->GetArrayLength(actions):0;
+    if(!actions||!types||!codes||!dirs||!restValues||
+       env->GetArrayLength(types)!=count||env->GetArrayLength(codes)!=count||
+       env->GetArrayLength(dirs)!=count||env->GetArrayLength(restValues)!=count){
+        return;
+    }
+    const auto n=static_cast<size_t>(std::max<jsize>(0,count));
+    std::vector<jint> a(n),t(n),c(n),d(n);
+    std::vector<jfloat> r(n);
+    if(count>0){
+        env->GetIntArrayRegion(actions,0,count,a.data());
+        env->GetIntArrayRegion(types,0,count,t.data());
+        env->GetIntArrayRegion(codes,0,count,c.data());
+        env->GetIntArrayRegion(dirs,0,count,d.data());
+        env->GetFloatArrayRegion(restValues,0,count,r.data());
+    }
+    std::vector<std::pair<GamepadAction,InputBinding>> entries;
+    entries.reserve(size_t(count));
+    for(jsize i=0;i<count;++i){
+        if(a[i]<0||a[i]>=jint(GamepadAction::Count))continue;
+        InputBindingType btype=t[i]==1?InputBindingType::Key:t[i]==2?InputBindingType::Axis:InputBindingType::None;
+        if(btype==InputBindingType::None)continue;
+        InputBinding binding=btype==InputBindingType::Key
+            ?InputBinding::key(int32_t(c[i]))
+            :InputBinding::axis(int32_t(c[i]),d[i]>=0?int8_t(1):int8_t(-1),float(r[i]));
+        entries.emplace_back(static_cast<GamepadAction>(a[i]),binding);
+    }
+    GamepadMode gmode=(mode==1)?GamepadMode::KeyboardOnly:GamepadMode::DirectInput;
+    std::lock_guard<std::mutex> lock(gamepadMutex);
+    gamepad.configure(entries,float(deadzone),gmode,setPadKey);
+    publishPadLocked();
+    __android_log_print(ANDROID_LOG_INFO,"NFSU2","Gamepad config applied: %zu bindings, deadzone=%.2f, mode=%d",
+                        entries.size(),double(gamepad.deadzone()),int(gamepad.mode()));
+}
 extern "C" JNIEXPORT void JNICALL Java_com_nfsu2_androidevolved_GameActivity_nativeWidescreen(JNIEnv*,jclass,jboolean enabled){setGuestWidescreen(enabled==JNI_TRUE);}
 extern "C" JNIEXPORT void JNICALL Java_com_nfsu2_androidevolved_GameActivity_nativeMods(JNIEnv*,jclass,jboolean enabled){setGuestMods(enabled==JNI_TRUE);}
 // Minimap at the top-left: the bottom-left corner sits under the steering thumb.
@@ -351,11 +415,21 @@ extern "C" JNIEXPORT void JNICALL Java_com_nfsu2_androidevolved_GameActivity_nat
 }
 extern "C" JNIEXPORT void JNICALL Java_com_nfsu2_androidevolved_GameActivity_nativeMinimapTop(JNIEnv*,jclass,jboolean top){nfs_widescreen_set_minimap_offset(top==JNI_TRUE?-230.0f:0.0f);}
 static bool compatCpuTextures=false;static unsigned compatBackBuffers=2;
+static std::atomic<bool> hostWeakGpu{false};
 extern "C" JNIEXPORT void JNICALL Java_com_nfsu2_androidevolved_GameActivity_nativeBackBuffers(JNIEnv*,jclass,jint count){
     compatBackBuffers=unsigned(count);setD3D9Compatibility(compatCpuTextures,compatBackBuffers);
 }
 extern "C" JNIEXPORT void JNICALL Java_com_nfsu2_androidevolved_GameActivity_nativeCpuTextures(JNIEnv*,jclass,jboolean enabled){
     compatCpuTextures=enabled==JNI_TRUE;setD3D9Compatibility(compatCpuTextures,compatBackBuffers);
+}
+extern "C" JNIEXPORT void JNICALL Java_com_nfsu2_androidevolved_GameActivity_nativeCpuAffinity(JNIEnv*,jclass,jint mode){
+    setGuestCpuAffinity(int(mode));
+}
+extern "C" JNIEXPORT void JNICALL Java_com_nfsu2_androidevolved_GameActivity_nativeRefreshRate(JNIEnv*,jclass,jint hz){
+    setGuestRefreshRate(unsigned(hz));
+}
+extern "C" JNIEXPORT void JNICALL Java_com_nfsu2_androidevolved_GameActivity_nativeWeakGpu(JNIEnv*,jclass,jboolean weak){
+    hostWeakGpu.store(weak==JNI_TRUE,std::memory_order_relaxed);
 }
 // A driver imported in the launcher replaces the system one for DXVK. The bootstrap
 // renderer, which links the system loader, is then skipped so one process never
@@ -388,6 +462,30 @@ static void configurePipelineCache(android_app* app){
     setenv("DXVK_STATE_CACHE","1",1);
     __android_log_print(ANDROID_LOG_INFO,"NFSU2","DXVK persistent pipeline state cache: %s",directory.c_str());
 }
+static void configureDxvkOptions(android_app* app){
+    const char* files=app->activity->internalDataPath;
+    if(!files||!*files)return;
+    auto directory=std::filesystem::path(files).parent_path()/"cache"/"dxvk-v2";
+    std::error_code error;std::filesystem::create_directories(directory,error);
+    if(error||access(directory.c_str(),W_OK)!=0)return;
+    long pages=sysconf(_SC_PHYS_PAGES);
+    long pageSize=sysconf(_SC_PAGE_SIZE);
+    unsigned long long totalRamMb=(pages>0&&pageSize>0)
+        ?(static_cast<unsigned long long>(pages)*static_cast<unsigned long long>(pageSize))/(1024ull*1024ull):0;
+    bool lowRam=totalRamMb>0&&totalRamMb<=4608;
+    bool weak=hostWeakGpu.load(std::memory_order_relaxed);
+    int compilerThreads=(lowRam||weak)?1:2;
+    auto confPath=directory/"dxvk.conf";
+    if(FILE* f=std::fopen(confPath.c_str(),"w")){
+        std::fprintf(f,"dxvk.numCompilerThreads = %d\n",compilerThreads);
+        if(lowRam)std::fprintf(f,"d3d9.evictManagedOnUnlock = True\n");
+        std::fclose(f);
+        setenv("DXVK_CONFIG_FILE",confPath.c_str(),1);
+        __android_log_print(ANDROID_LOG_INFO,"NFSU2",
+            "DXVK config: RAM=%llu MiB, weakGpu=%d, numCompilerThreads=%d, evictManaged=%d",
+            totalRamMb,int(weak),compilerThreads,int(lowRam));
+    }
+}
 void android_main(android_app* app) {
     configurePipelineCache(app);
     Host host; app->userData = &host; app->onAppCmd = onCommand;app->onInputEvent=onInput;
@@ -404,8 +502,12 @@ void android_main(android_app* app) {
         const bool active = host.resumed && app->window && !host.failed;
         int id = ALooper_pollOnce(active ? (d3d9RequestsSurface()?16:0) : -1, nullptr, &events, reinterpret_cast<void**>(&source));
         if (id >= 0 && source) source->process(app, source);
-        if(gamepadsRemoved.exchange(false)){gamepad.releaseAll(setPadKey);publishPad();}
-        gamepad.setKeyEmulation(!guestGamepadInUse());gamepad.refresh(guestDrivingControls(),setPadKey);
+        {
+            std::lock_guard<std::mutex> lock(gamepadMutex);
+            if(gamepadsRemoved.exchange(false)){gamepad.releaseAll(setPadKey);publishPadLocked();}
+            gamepad.setKeyEmulation(!guestGamepadInUse());
+            gamepad.refresh(guestDrivingControls(),setPadKey);
+        }
         if (app->destroyRequested) break;
         if (!host.resumed || !app->window || host.failed) continue;
         try {
@@ -423,6 +525,7 @@ void android_main(android_app* app) {
                 }
                 if (!host.guestAttempted) {
                     host.guestAttempted = true;
+                    configureDxvkOptions(app);
                     host.guestWorker.start(std::string(kGameRoot) + "/SPEED2.EXE");
                 }
             }
