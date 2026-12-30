@@ -204,6 +204,17 @@ inline int32_t findThreadTidByName(const char* prefix) {
     return found;
 }
 
+// How long the drawing thread may watch for its turn before it sleeps, in microseconds
+// (guest_machine.h). Watching keeps a core busy, so only with four or more fast cores of
+// 2.5 GHz or more; phones with fewer or slower ones (2+6 designs, eight little cores) sleep at once.
+inline unsigned machineSpinFor(){
+    const cpu_set_t& fast=performanceCores();long fastest=0;
+    for(unsigned cpu=0;cpu<32;++cpu)fastest=std::max(fastest,readCpuValue(cpu,"cpufreq/cpuinfo_max_freq"));
+    const unsigned spin=CPU_COUNT(&fast)>=4&&fastest>=2500000?100:0;
+    NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Guest threads: fastest core %ld MHz, turn watch %u us",fastest/1000,spin);
+    return spin;
+}
+
 // APerformanceHint is API 33 in the NDK headers' sense; this APK starts at API 29.
 class FrameWorkHint {
     using Manager = struct APerformanceHintManager;
